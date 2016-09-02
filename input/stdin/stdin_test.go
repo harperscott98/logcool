@@ -3,9 +3,14 @@ package stdininput
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/wgliang/logcool/utils"
 )
+
+func init() {
+	utils.RegistInputHandler(ModuleName, InitHandler)
+}
 
 func Test_InitHandler(t *testing.T) {
 	config := utils.ConfigRaw{}
@@ -17,6 +22,15 @@ func Test_InitHandler(t *testing.T) {
 }
 
 func Test_Start(t *testing.T) {
-	// config := DefaultInputConfig()
-	// config.Start()
+	conf, err := utils.LoadFromString(`{
+		"input": [{
+			"type": "stdin"
+		}]
+	}`)
+	err = conf.RunInputs()
+	if err != nil {
+		fmt.Println(err)
+	}
+
+	time.Sleep(time.Duration(5) * time.Second)
 }
