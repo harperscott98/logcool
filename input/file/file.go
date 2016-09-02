@@ -6,14 +6,17 @@ package fileinput
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
+	"io/ioutil"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/Sirupsen/logrus"
+	log "github.com/Sirupsen/logrus"
 	"github.com/fsnotify/fsnotify"
 
 	"github.com/wgliang/logcool/utils"
@@ -24,13 +27,22 @@ const (
 	ModuleName = "file"
 )
 
+var (
+	mapWatcher = map[string]*fsnotify.Watcher{}
+)
+
+type SinceDBInfo struct {
+	Offset int64 `json:"offset"`
+}
+
 // Define fileinput' config.
 type InputConfig struct {
 	utils.InputConfig
-	Path          string `json:"path"`
-	StartPos      string `json:"start_position"`
-	SincePath     string `json:"since_path"`
-	SinceInterval int    `json:"since_interval"`
+	DirsPath  []string `json:"dirspath"`
+	FileType  string   `json:"filetype"`
+	StartPos  string   `json:"startpos"`
+	SincePath string   `json:"sincepath"`
+	Intervals int      `json:"intervals"`
 
 	hostname          string
 	SinceDBInfos      map[string]*SinceDBInfo
@@ -46,16 +58,13 @@ func InitHandler(confraw *utils.ConfigRaw) (retconf utils.TypeInputConfig, err e
 				Type: ModuleName,
 			},
 		},
-		StartPos:      "end",
-		SincePath:     ".sincedb.json",
-		SinceInterval: 15,
 
 		SinceDBInfos: map[string]*SinceDBInfo{},
 	}
 	if err = utils.ReflectConfig(confraw, &conf); err != nil {
 		return
 	}
-
+	// get hostname.
 	if conf.hostname, err = os.Hostname(); err != nil {
 		return
 	}
@@ -66,10 +75,94 @@ func InitHandler(confraw *utils.ConfigRaw) (retconf utils.TypeInputConfig, err e
 
 // Input's start,and this is the main function of input.
 func (ic *InputConfig) Start() {
-	ic.Invoke(ic.start)
+	ic.Invoke(ic.monitor)
 }
 
-func (ic *InputConfig) start(logger *logrus.Logger, inchan utils.InChan) (err error) {
+// load current since data.
+func (ic *InputConfig) LoadSinceData() (err error) {
+	var (
+		raw []byte
+	)
+	log.Debug("LoadSinceDBInfos")
+	ic.SinceDBInfos = map[string]*SinceDBInfo{}
+
+	if ic.SincePath == "" || ic.SincePath == "/dev/null" {
+		log.Warnf("No valid sincedb path")
+		return
+	}
+	if _, err = os.Stat(ic.SincePath); err != nil {
+		log.Debugf("sincedb not found: %q", ic.SincePath)
+		return
+	}
+
+	if raw, err = ioutil.ReadFile(ic.SincePath); err != nil {
+		log.Errorf("Read sincedb failed: %q\n%s", ic.SincePath, err)
+		return
+	}
+
+	if err = json.Unmarshal(raw, &ic.SinceDBInfos); err != nil {
+		log.Errorf("Unmarshal sincedb failed: %q\n%s", ic.SincePath, err)
+		return
+	}
+
+	return
+}
+
+// save since data info.
+func (ic *InputConfig) SaveSinceDBInfos() (err error) {
+	var (
+		raw []byte
+	)
+	log.Debug("SaveSinceDBInfos")
+	ic.SinceLastSaveTime = time.Now()
+
+	if ic.SincePath == "" || ic.SincePath == "/dev/null" {
+		log.Warnf("No valid sincedb path")
+		return
+	}
+
+	if raw, err = json.Marshal(ic.SinceDBInfos); err != nil {
+		log.Errorf("Marshal sincedb failed: %s", err)
+		return
+	}
+	ic.sinceLastInfos = raw
+
+	if err = ioutil.WriteFile(ic.SincePath, raw, 0664); err != nil {
+		log.Errorf("Write sincedb failed: %q\n%s", ic.SincePath, err)
+		return
+	}
+
+	return
+}
+
+// check since data info.
+func (ic *InputConfig) CheckSaveSinceDBInfos() (err error) {
+	var (
+		raw []byte
+	)
+	if time.Since(ic.SinceLastSaveTime) > time.Duration(ic.Intervals)*time.Second {
+		if raw, err = json.Marshal(ic.SinceDBInfos); err != nil {
+			log.Errorf("Marshal sincedb failed: %s", err)
+			return
+		}
+		if bytes.Compare(raw, ic.sinceLastInfos) != 0 {
+			err = ic.SaveSinceDBInfos()
+		}
+	}
+	return
+}
+
+// load check save since data
+func (ic *InputConfig) LoopCheckSaveSinceInfos() (err error) {
+	for {
+		time.Sleep(time.Duration(ic.Intervals) * time.Second)
+		if err = ic.CheckSaveSinceDBInfos(); err != nil {
+			return
+		}
+	}
+}
+
+func (ic *InputConfig) monitor(logger *logrus.Logger, inchan utils.InChan) (err error) {
 	defer func() {
 		if err != nil {
 			logger.Errorln(err)
@@ -77,36 +170,45 @@ func (ic *InputConfig) start(logger *logrus.Logger, inchan utils.InChan) (err er
 	}()
 
 	var (
-		matches []string
+		matches = make([]string, 0)
 		fi      os.FileInfo
 	)
 
 	if err = ic.LoadSinceData(); err != nil {
 		return
 	}
-
-	if matches, err = filepath.Glob(ic.Path); err != nil {
-		return err
+	// load all files.
+	if len(ic.DirsPath) < 1 {
+		return
+	}
+	for _, dir := range ic.DirsPath {
+		var matche []string
+		matche, err = fileList(dir, ic.FileType)
+		if err != nil {
+			logger.Errorln(err)
+		}
+		matches = append(matches, matche...)
 	}
 
 	go ic.LoopCheckSaveSinceInfos()
 
 	for _, fpath := range matches {
+		// get all sysmlinks.
 		if fpath, err = filepath.EvalSymlinks(fpath); err != nil {
 			logger.Errorf("Get symlinks failed: %q\n%v", fpath, err)
 			continue
 		}
-
+		// check file status.
 		if fi, err = os.Stat(fpath); err != nil {
-			logger.Errorf("stat(%q) failed\n%s", ic.Path, err)
+			logger.Errorf("Stat(%q) failed\n%s", ic.DirsPath, err)
 			continue
 		}
-
+		// check file isDir?
 		if fi.IsDir() {
-			logger.Infof("Skipping directory: %q", ic.Path)
+			logger.Infof("Skipping directory: %q", ic.DirsPath)
 			continue
 		}
-
+		// monitor file.
 		readEventChan := make(chan fsnotify.Event, 10)
 		go ic.loopRead(readEventChan, fpath, logger, inchan)
 		go ic.loopWatch(readEventChan, fpath, fsnotify.Create|fsnotify.Write)
@@ -138,27 +240,27 @@ func (ic *InputConfig) loopRead(
 		logger.Errorf("Get symlinks failed: %q\n%v", fpath, err)
 		return
 	}
-
+	// if no path's since, add a null SinceDB.
 	if since, ok = ic.SinceDBInfos[fpath]; !ok {
 		ic.SinceDBInfos[fpath] = &SinceDBInfo{}
 		since = ic.SinceDBInfos[fpath]
 	}
-
+	// set or get offset index.
 	if since.Offset == 0 {
 		if ic.StartPos == "end" {
-			whence = os.SEEK_END
+			whence = os.SEEK_END // SEEK_END = 2
 		} else {
-			whence = os.SEEK_SET
+			whence = os.SEEK_SET // SEEK_SET = 0
 		}
 	} else {
-		whence = os.SEEK_SET
+		whence = os.SEEK_SET // SEEK_SET = 0
 	}
-
-	if fp, reader, err = openfile(fpath, since.Offset, whence); err != nil {
+	// open the file.
+	if fp, reader, err = openFile(fpath, since.Offset, whence); err != nil {
 		return
 	}
 	defer fp.Close()
-
+	// seek beginning.
 	if truncated, err = isTruncated(fp, since); err != nil {
 		return
 	}
@@ -170,7 +272,7 @@ func (ic *InputConfig) loopRead(
 			return
 		}
 	}
-
+	// load all data.
 	for {
 		if line, size, err = readLine(reader, buffer); err != nil {
 			if err == io.EOF {
@@ -180,7 +282,7 @@ func (ic *InputConfig) loopRead(
 					logger.Warnf("File recreated, seeking to beginning: %q", fpath)
 					fp.Close()
 					since.Offset = 0
-					if fp, reader, err = openfile(fpath, since.Offset, os.SEEK_SET); err != nil {
+					if fp, reader, err = openFile(fpath, since.Offset, os.SEEK_SET); err != nil {
 						return
 					}
 				}
@@ -221,7 +323,7 @@ func (ic *InputConfig) loopRead(
 	}
 }
 
-func (self *InputConfig) loopWatch(readEventChan chan fsnotify.Event, fpath string, op fsnotify.Op) (err error) {
+func (ic *InputConfig) loopWatch(readEventChan chan fsnotify.Event, fpath string, op fsnotify.Op) (err error) {
 	var (
 		event fsnotify.Event
 	)
@@ -248,7 +350,7 @@ func isTruncated(fp *os.File, since *SinceDBInfo) (truncated bool, err error) {
 	return
 }
 
-func openfile(fpath string, offset int64, whence int) (fp *os.File, reader *bufio.Reader, err error) {
+func openFile(fpath string, offset int64, whence int) (fp *os.File, reader *bufio.Reader, err error) {
 	if fp, err = os.Open(fpath); err != nil {
 		return
 	}
@@ -279,31 +381,22 @@ func readLine(reader *bufio.Reader, buffer *bytes.Buffer) (line string, size int
 			return
 		}
 
-		if isPartialLine(segment) {
+		if len(segment) < 1 {
 			time.Sleep(1 * time.Second)
 		} else {
-			size = buffer.Len()
-			line = buffer.String()
-			buffer.Reset()
-			line = strings.TrimRight(line, "\r\n")
-			return
+			if segment[len(segment)-1] != '\n' {
+				time.Sleep(1 * time.Second)
+			} else {
+				size = buffer.Len()
+				line = buffer.String()
+				buffer.Reset()
+				line = strings.TrimRight(line, "\r\n")
+				return
+			}
+
 		}
 	}
 }
-
-func isPartialLine(segment []byte) bool {
-	if len(segment) < 1 {
-		return true
-	}
-	if segment[len(segment)-1] != '\n' {
-		return true
-	}
-	return false
-}
-
-var (
-	mapWatcher = map[string]*fsnotify.Watcher{}
-)
 
 func waitWatchEvent(fpath string, op fsnotify.Op) (event fsnotify.Event, err error) {
 	var (
@@ -320,7 +413,6 @@ func waitWatchEvent(fpath string, op fsnotify.Op) (event fsnotify.Event, err err
 	fdir = filepath.Dir(fpath)
 
 	if watcher, ok = mapWatcher[fdir]; !ok {
-		//		logger.Debugf("create new watcher for %q", fdir)
 		if watcher, err = fsnotify.NewWatcher(); err != nil {
 			err = errors.New("create new watcher failed: " + fdir)
 			return
@@ -349,4 +441,28 @@ func waitWatchEvent(fpath string, op fsnotify.Op) (event fsnotify.Event, err err
 			return
 		}
 	}
+}
+
+// list all config templates.
+func fileList(dirPath string, suffix string) (files []string, err error) {
+	files = make([]string, 0, 10)
+
+	dir, err := ioutil.ReadDir(dirPath)
+	if err != nil {
+		return nil, err
+	}
+
+	PthSep := string(os.PathSeparator)
+	suffix = strings.ToUpper(suffix)
+
+	for _, fi := range dir {
+		if fi.IsDir() {
+			continue
+		}
+		if strings.HasSuffix(strings.ToUpper(fi.Name()), suffix) {
+			files = append(files, dirPath+PthSep+fi.Name())
+		}
+	}
+
+	return files, nil
 }
